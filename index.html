@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Aegon oefenhandel</title>
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#111;--card:#f2f2f7;--groen:#1a9e4b;--rood:#d93025}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--fg:#f2f2f2;--card:#1c1c1e}}
+body{margin:0;padding:12px;padding-top:max(12px,env(safe-area-inset-top));font:15px -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+h1{font-size:20px;margin:4px 0}
+.sub{opacity:.6;font-size:12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+.card{background:var(--card);border-radius:12px;padding:10px}
+.card span{font-size:12px;opacity:.6}
+.card b{display:block;font-size:18px;margin-top:2px}
+#chart{height:340px;margin:8px 0}
+#rsi{height:110px}
+button{font:inherit;padding:12px;border:0;border-radius:10px;width:100%;color:#fff;background:#007aff}
+.knoppen{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin:10px 0}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:6px 4px;border-bottom:1px solid #8884;text-align:left}
+details{background:var(--card);border-radius:12px;padding:10px;margin:10px 0}
+label{display:flex;justify-content:space-between;align-items:center;margin:8px 0;gap:8px}
+input,select{font:inherit;width:50%}
+</style>
+</head>
+<body>
+<h1>📈 Aegon oefenhandel</h1>
+<div class="sub">Oefenmodus: er worden geen echte orders geplaatst.</div>
+
+<div class="grid">
+  <div class="card"><span>Koers</span><b id="koers">–</b></div>
+  <div class="card"><span>Signaal</span><b id="signaal">–</b></div>
+  <div class="card"><span>Positie</span><b id="positie">–</b></div>
+  <div class="card"><span>Oefengeld</span><b id="cash">–</b></div>
+  <div class="card" style="grid-column:span 2"><span>Totale waarde (winst/verlies)</span><b id="waarde">–</b></div>
+</div>
+<div class="sub" id="status">Laden…</div>
+
+<div id="chart"></div>
+<div id="rsi"></div>
+
+<div class="knoppen">
+  <button id="koop" style="background:var(--groen)">Koop 50</button>
+  <button id="verkoop" style="background:var(--rood)">Verkoop 50</button>
+  <button id="reset" style="background:#8e8e93">Reset</button>
+</div>
+
+<details>
+  <summary>⚙️ Instellingen</summary>
+  <label>Ticker <input id="s_ticker"></label>
+  <label>Candles <select id="s_interval"><option>1m</option><option>5m</option><option>15m</option></select></label>
+  <label>EMA kort <input id="s_kort" type="number"></label>
+  <label>EMA lang <input id="s_lang" type="number"></label>
+  <label>RSI-periode <input id="s_rsi" type="number"></label>
+  <label>Kosten per order (€) <input id="s_kosten" type="number" step="0.25"></label>
+  <label>Startkapitaal (€) <input id="s_start" type="number" step="100"></label>
+  <label>Verversen (sec) <input id="s_verversen" type="number"></label>
+  <label>Automatisch oefenhandelen <input id="s_auto" type="checkbox" style="width:auto"></label>
+  <label>CORS-proxy <input id="s_proxy"></label>
+  <button id="opslaan">Opslaan</button>
+</details>
+
+<h3>Transacties</h3>
+<table><thead><tr><th>Tijd</th><th>Soort</th><th>Prijs</th><th>Reden</th></tr></thead>
+<tbody id="trades"></tbody></table>
+
+<script>
+const AANTAL = 50;
+const STD = {ticker:"AGN.AS", interval:"5m", kort:20, lang:50, rsi:14, kosten:1,
+             start:1000, verversen:60, auto:true, proxy:"https://corsproxy.io/?url="};
+const RESERVE_PROXY = "https://api.allorigins.win/raw?url=";
+
+// ---------- Opslag in Safari ----------
+const lees = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const schrijf = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+let cfg = {...STD, ...lees("cfg", {})};
+const nieuwePortefeuille = () => ({start:cfg.start, cash:cfg.start, aantal:0, trades:[], laatste:null});
+let p = lees("portefeuille", null) || nieuwePortefeuille();
+const bewaar = () => schrijf("portefeuille", p);
+const geld = x => x.toLocaleString("nl-NL", {style:"currency", currency:"EUR"});
+const tijdTekst = t => new Date(t * 1000).toISOString().slice(5, 16).replace("T", " ");
+const $ = id => document.getElementById(id);
+
+// ---------- Koersdata (Yahoo via CORS-proxy) ----------
+async function haalData() {
+  const range = {"1m":"5d", "5m":"30d", "15m":"60d"}[cfg.interval];
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(cfg.ticker)}`
+            + `?interval=${cfg.interval}&range=${range}&_=${Date.now()}`;
+  const proxies = [...new Set([cfg.proxy, RESERVE_PROXY])];
+  let fout;
+  for (const px of proxies) {
+    try {
+      const r = await fetch(px ? px + encodeURIComponent(url) : url, {cache:"no-store"});
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const j = await r.json();
+      const res = j.chart?.result?.[0];
+      if (!res) throw new Error(j.chart?.error?.description || "Geen data");
+      const q = res.indicators.quote[0], off = res.meta.gmtoffset || 0;
+      const rijen = [];
+      res.timestamp.forEach((t, i) => {
+        if ([q.open[i], q.high[i], q.low[i], q.close[i]].some(v => v == null)) return;
+        rijen.push({time:t + off, open:q.open[i], high:q.high[i], low:q.low[i], close:q.close[i]});
+      });
+      return rijen;
+    } catch (e) { fout = e; }
+  }
+  throw fout;
+}
+
+// ---------- Indicatoren ----------
+function ema(a, n) { const k = 2 / (n + 1); let e = a[0]; return a.map(v => e = v * k + e * (1 - k)); }
+function rsi(c, n) {
+  const a = 1 / n, out = [NaN]; let w = 0, v = 0;
+  for (let i = 1; i < c.length; i++) {
+    const d = c[i] - c[i - 1];
+    if (i === 1) { w = Math.max(d, 0); v = Math.max(-d, 0); }
+    else { w = a * Math.max(d, 0) + (1 - a) * w; v = a * Math.max(-d, 0) + (1 - a) * v; }
+    out.push(v === 0 ? 100 : 100 - 100 / (1 + w / v));
+  }
+  return out;
+}
+
+// ---------- Oefenhandel ----------
+function handel(soort, prijs, candle, reden) {
+  if (soort === "KOOP") {
+    const totaal = AANTAL * prijs + cfg.kosten;
+    if (p.aantal > 0 || p.cash < totaal) return false;
+    p.cash -= totaal; p.aantal += AANTAL;
+  } else {
+    if (p.aantal < AANTAL) return false;
+    p.cash += AANTAL * prijs - cfg.kosten; p.aantal -= AANTAL;
+  }
+  p.trades.push({tijd:new Date().toLocaleString("nl-NL"), candle, soort, prijs, reden});
+  bewaar();
+  return true;
+}
+
+// ---------- Grafieken ----------
+const opties = {
+  autoSize:true,
+  layout:{background:{color:"transparent"}, textColor:getComputedStyle(document.body).color},
+  grid:{vertLines:{visible:false}, horzLines:{color:"rgba(136,136,136,.2)"}},
+  timeScale:{timeVisible:true, secondsVisible:false}, rightPriceScale:{borderVisible:false}
+};
+const chart = LightweightCharts.createChart($("chart"), opties);
+const candles = chart.addCandlestickSeries();
+const lijnKort = chart.addLineSeries({color:"#ff9500", lineWidth:2, priceLineVisible:false});
+const lijnLang = chart.addLineSeries({color:"#007aff", lineWidth:2, priceLineVisible:false});
+const rsiChart = LightweightCharts.createChart($("rsi"), opties);
+const rsiLijn = rsiChart.addLineSeries({color:"#af52de", lineWidth:2, priceLineVisible:false});
+rsiLijn.createPriceLine({price:70, color:"#888", lineStyle:2});
+rsiLijn.createPriceLine({price:30, color:"#888", lineStyle:2});
+chart.timeScale().subscribeVisibleLogicalRangeChange(r => r && rsiChart.timeScale().setVisibleLogicalRange(r));
+
+let laatste = null, signaal = "WACHTEN", bezig = false;
+
+function toonPortefeuille() {
+  if (!laatste) return;
+  const prijs = laatste.prijs, waarde = p.cash + p.aantal * prijs, winst = waarde - p.start;
+  $("koers").textContent = geld(prijs);
+  $("signaal").textContent = {KOPEN:"🟢 KOPEN", VERKOPEN:"🔴 VERKOPEN", WACHTEN:"⚪ WACHTEN"}[signaal];
+  $("positie").textContent = p.aantal + " stuks";
+  $("cash").textContent = geld(p.cash);
+  $("waarde").innerHTML = `${geld(waarde)} <span style="color:var(--${winst >= 0 ? "groen" : "rood"})">`
+    + `(${winst >= 0 ? "+" : ""}${geld(winst)})</span>`;
+  $("trades").innerHTML = p.trades.slice().reverse().map(t =>
+    `<tr><td>${t.tijd}</td><td>${t.soort}</td><td>${geld(t.prijs)}</td><td>${t.reden}</td></tr>`).join("")
+    || `<tr><td colspan="4">Nog geen transacties.</td></tr>`;
+  const eerste = laatste.d[0].time;
+  candles.setMarkers(p.trades.filter(t => t.candle >= eerste)
+    .sort((a, b) => a.candle - b.candle)
+    .map(t => t.soort === "KOOP"
+      ? {time:t.candle, position:"belowBar", color:"#1a9e4b", shape:"arrowUp", text:"K"}
+      : {time:t.candle, position:"aboveBar", color:"#d93025", shape:"arrowDown", text:"V"}));
+}
+
+async function ververs() {
+  if (bezig) return;
+  bezig = true;
+  try {
+    const alle = await haalData();
+    if (alle.length < cfg.lang + 2) throw new Error("Te weinig koersdata. Klopt de ticker?");
+    const c = alle.map(x => x.close);
+    const ek = ema(c, cfg.kort), el = ema(c, cfg.lang), r = rsi(c, cfg.rsi);
+
+    // Signaal op de laatste AFGESLOTEN candle
+    const i = alle.length - 2;
+    const kruis = (ek[i] > el[i]) - (ek[i - 1] > el[i - 1]);
+    signaal = kruis === 1 && r[i] < 70 ? "KOPEN" : kruis === -1 ? "VERKOPEN" : "WACHTEN";
+    const prijs = c[c.length - 1];
+
+    if (cfg.auto && signaal !== "WACHTEN" && p.laatste !== alle[i].time) {
+      p.laatste = alle[i].time;
+      handel(signaal === "KOPEN" ? "KOOP" : "VERKOOP", prijs, alle[i].time, `EMA-kruising (${cfg.interval})`);
+      bewaar();
+    }
+
+    const n = 300, d = alle.slice(-n), s = alle.length - d.length;
+    candles.setData(d);
+    lijnKort.setData(d.map((x, j) => ({time:x.time, value:ek[s + j]})));
+    lijnLang.setData(d.map((x, j) => ({time:x.time, value:el[s + j]})));
+    rsiLijn.setData(d.map((x, j) => ({time:x.time, value:r[s + j]})).filter(x => !isNaN(x.value)));
+    laatste = {d, prijs, tijd:alle.at(-1).time};
+    toonPortefeuille();
+    $("status").textContent = `Koers van ${tijdTekst(laatste.tijd)} · RSI ${r.at(-1).toFixed(1)} · `
+      + `bijgewerkt ${new Date().toLocaleTimeString("nl-NL")}`;
+  } catch (e) {
+    $("status").textContent = `⚠️ ${e.message} (nieuwe poging over ${cfg.verversen} sec)`;
+  }
+  bezig = false;
+}
+
+// ---------- Knoppen ----------
+$("koop").onclick = () => {
+  if (laatste && !handel("KOOP", laatste.prijs, laatste.tijd, "handmatig"))
+    alert("Kan niet kopen: je hebt al een positie of te weinig oefengeld.");
+  toonPortefeuille();
+};
+$("verkoop").onclick = () => {
+  if (laatste && !handel("VERKOOP", laatste.prijs, laatste.tijd, "handmatig"))
+    alert("Geen positie om te verkopen.");
+  toonPortefeuille();
+};
+$("reset").onclick = () => {
+  if (confirm("Oefenportefeuille wissen?")) { p = nieuwePortefeuille(); bewaar(); toonPortefeuille(); }
+};
+
+// ---------- Instellingen ----------
+const velden = {ticker:"s_ticker", interval:"s_interval", kort:"s_kort", lang:"s_lang", rsi:"s_rsi",
+                kosten:"s_kosten", start:"s_start", verversen:"s_verversen", proxy:"s_proxy"};
+for (const [k, id] of Object.entries(velden)) $(id).value = cfg[k];
+$("s_auto").checked = cfg.auto;
+
+let timer;
+function startTimer() { clearInterval(timer); timer = setInterval(ververs, Math.max(15, cfg.verversen) * 1000); }
+$("opslaan").onclick = () => {
+  for (const [k, id] of Object.entries(velden)) {
+    const v = $(id).value;
+    cfg[k] = ["ticker", "interval", "proxy"].includes(k) ? v.trim() : Number(v);
+  }
+  cfg.auto = $("s_auto").checked;
+  schrijf("cfg", cfg);
+  startTimer();
+  ververs();
+};
+
+// Scherm aan houden en direct verversen als je terugkomt in Safari
+async function houdSchermAan() { try { await navigator.wakeLock?.request("screen"); } catch {} }
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") { houdSchermAan(); ververs(); }
+});
+document.addEventListener("click", houdSchermAan, {once:true});
+
+startTimer();
+ververs();
+</script>
+</body>
+</html>
